@@ -60,9 +60,15 @@ app.use(rateLimit({
 // Auth rate limiter — relaxed for development
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: process.env.NODE_ENV === 'production' ? 20 : 100,
-  skip: (req) => req.ip === '127.0.0.1' || req.ip === '::1' || req.ip === '::ffff:127.0.0.1',
-  message: { success: false, message: 'Too many login attempts, please try again later.' },
+  max: process.env.NODE_ENV === 'production' ? 100 : 300,
+  // Only FAILED attempts count — successful logins/refreshes don't use up the quota
+  skipSuccessfulRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) =>
+    req.ip === '127.0.0.1' || req.ip === '::1' || req.ip === '::ffff:127.0.0.1' ||
+    req.path === '/refresh',
+  message: { success: false, message: 'Too many login attempts, please try again in a few minutes.' },
 });
 
 // Newer route files are mounted safely: if a file isn't deployed yet, log a warning
