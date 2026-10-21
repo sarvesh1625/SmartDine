@@ -70,6 +70,121 @@ async function markOrderPaid(orderId, gatewayOrderId, gatewayPaymentId, method) 
   console.log(`Order ${order.id} paid via ${method} — kitchen notified`);
 }
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHONEPE v2 (Standard Checkout, Client ID + Client Secret)
+// Newer PhonePe accounts get a Client ID (starts with "SU"), Client Secret and Client Version
+// instead of Merchant ID + Salt Key. We store them in the existing columns so no DB change:
+//   phonepe_merchant_id  = Client ID      phonepe_salt_key   = Client Secret
+//   phonepe_salt_index   = Client Version phonepe_env        = PROD or UAT
+// ─────────────────────────────────────────────────────────────────────────────
+const isPhonePeV2 = (r) => /^SU/i.test(String(r?.phonepe_merchant_id || '').trim());
+const ppUrls = (r) => r.phonepe_env === 'PROD'
+  ? { auth: 'https://api.phonepe.com/apis/identity-manager/v1/oauth/token', pg: 'https://api.phonepe.com/apis/pg' }
+  : { auth: 'https://api-preprod.phonepe.com/apis/pg-sandbox/v1/oauth/token', pg: 'https://api-preprod.phonepe.com/apis/pg-sandbox' };
+
+const ppTokenCache = new Map();
+async function phonePeToken(r) {
+  const clientId = String(r.phonepe_merchant_id).trim();
+  const key = `${r.phonepe_env}:${clientId}`;
+  const hit = ppTokenCache.get(key);
+  if (hit && hit.expiresAt - 60 > Date.now() / 1000) return hit.token;
+
+  const res = await fetch(ppUrls(r).auth, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id:      clientId,
+      client_version: String(r.phonepe_salt_index || 1),
+      client_secret:  String(r.phonepe_salt_key).trim(),
+      grant_type:     'client_credentials',
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    console.error('PhonePe v2 auth failed:', res.status, JSON.stringify(data));
+    throw new AppError('PhonePe rejected the Client ID/Secret. Check Settings → Payments (and that Test Mode matches UAT/PROD).', 400);
+  }
+  ppTokenCache.set(key, { token: data.access_token, expiresAt: Number(data.expires_at) || (Date.now() / 1000 + 600) });
+  return data.access_token;
+}
+
+async function phonePeV2Status(r, merchantOrderId) {
+  const token = await phonePeToken(r);
+  const res = await fetch(`${ppUrls(r).pg}/checkout/v2/order/${encodeURIComponent(merchantOrderId)}/status?details=false`, {
+    headers: { 'Content-Type': 'application/json', Authorization: `O-Bearer ${token}` },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { console.error('PhonePe v2 status failed:', res.status, JSON.stringify(data)); return null; }
+  return data;   // { orderId, state: PENDING|COMPLETED|FAILED, amount (paise), paymentDetails: [...] }
+}
+
+// Marks the order/booking for this PhonePe transaction as paid — only if the amount matches exactly.
+async function applyPhonePePayment({ restaurantId, merchantTxnId, paidPaise, transactionId, payerPhone, method = 'upi' }) {
+  const recordId = fromTxnId(merchantTxnId);
+  let matchedOrderId = null;
+  let matchedBooking = false;
+
+  const order = await queryOne(
+    'SELECT id, final_amount, payment_status FROM orders WHERE id = ? AND restaurant_id = ?',
+    [recordId, restaurantId]
+  );
+  if (order) {
+    if (Math.round(Number(order.final_amount) * 100) !== paidPaise) {
+      console.error(`PhonePe: amount mismatch on order ${order.id} (paid ${paidPaise}p, expected ${Math.round(Number(order.final_amount) * 100)}p) — NOT marked paid`);
+    } else {
+      matchedOrderId = order.id;
+      if (order.payment_status !== 'paid') {
+        await markOrderPaid(order.id, merchantTxnId, transactionId || merchantTxnId, method);
+      }
+    }
+  } else {
+    const booking = await queryOne(
+      'SELECT id, customer_name, advance_amount, balance_amount, payment_status FROM bookings WHERE id = ? AND restaurant_id = ?',
+      [recordId, restaurantId]
+    );
+    if (booking && Math.round(Number(booking.advance_amount) * 100) === paidPaise && booking.payment_status !== 'paid') {
+      await query(`UPDATE bookings SET payment_status = 'paid', status = 'confirmed' WHERE id = ?`, [booking.id]);
+      matchedBooking = true;
+      emitToRestaurant(restaurantId, 'booking_confirmed', {
+        bookingId: booking.id, customerName: booking.customer_name,
+        advanceAmount: booking.advance_amount, balanceAmount: booking.balance_amount,
+        paymentMethod: 'upi',
+        message: `Booking confirmed! ${booking.customer_name} paid ₹${booking.advance_amount} via PhonePe`,
+      });
+    } else if (!booking) {
+      console.error(`PhonePe: payment ${merchantTxnId} matches no order or booking at restaurant ${restaurantId}`);
+    }
+  }
+
+  if (matchedOrderId || matchedBooking) {
+    emitToRestaurant(restaurantId, 'upi_payment_received', {
+      amount: paidPaise / 100, payerPhone, txnId: merchantTxnId,
+      orderId: matchedOrderId, receivedAt: new Date().toISOString(),
+    });
+  }
+  return matchedOrderId;
+}
+
+// Asks PhonePe directly (server to server) whether a payment is complete. We never trust the
+// webhook body itself — only PhonePe's own answer to this call.
+async function settlePhonePeV2(restaurant, merchantOrderId) {
+  const st = await phonePeV2Status(restaurant, merchantOrderId);
+  if (!st) return { state: 'UNKNOWN' };
+  if (st.state === 'COMPLETED') {
+    const done = (st.paymentDetails || []).find(d => d.state === 'COMPLETED') || {};
+    await applyPhonePePayment({
+      restaurantId: restaurant.id, merchantTxnId: merchantOrderId,
+      paidPaise: Number(st.amount), transactionId: done.transactionId,
+      method: done.paymentMode && /CARD|NET/.test(done.paymentMode) ? 'card' : 'upi',
+    });
+  } else if (st.state === 'FAILED') {
+    await query(`UPDATE orders SET payment_status = 'failed' WHERE id = ? AND restaurant_id = ? AND payment_status <> 'paid'`,
+      [fromTxnId(merchantOrderId), restaurant.id]);
+  }
+  return { state: st.state };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. RAZORPAY WEBHOOK
 // URL: POST /api/v1/webhooks/razorpay
@@ -415,6 +530,33 @@ router.post(['/phonepe-init', '/payment-init'], express.json(), async (req, res,
       returnPath = `/booking/${booking.id}`;
     }
 
+    // ── Newer accounts: Client ID + Client Secret (Standard Checkout v2) ──
+    if (isPhonePeV2(restaurant)) {
+      const frontendUrl2 = process.env.FRONTEND_URL || 'http://localhost:3000';
+      const merchantOrderId = toTxnId(recordId);
+      const token = await phonePeToken(restaurant);
+      const resp = await fetch(`${ppUrls(restaurant).pg}/checkout/v2/pay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `O-Bearer ${token}` },
+        body: JSON.stringify({
+          merchantOrderId,
+          amount: Math.round(amount * 100),
+          expireAfter: 1200,
+          paymentFlow: {
+            type: 'PG_CHECKOUT',
+            message: `Payment to ${restaurant.name}`.slice(0, 50),
+            merchantUrls: { redirectUrl: `${frontendUrl2}${returnPath}` },
+          },
+        }),
+      });
+      const d = await resp.json().catch(() => ({}));
+      if (resp.ok && d.redirectUrl) {
+        return res.json({ success: true, data: { redirectUrl: d.redirectUrl, txnId: merchantOrderId } });
+      }
+      console.error('PhonePe v2 pay failed:', resp.status, JSON.stringify(d));
+      return res.status(400).json({ success: false, message: d.message || d.code || 'PhonePe payment initiation failed' });
+    }
+
     const isUAT       = restaurant.phonepe_env !== 'PROD';
     const baseUrl     = isUAT
       ? 'https://api-preprod.phonepe.com/apis/pg-sandbox'
@@ -468,6 +610,24 @@ router.post(['/phonepe-init', '/payment-init'], express.json(), async (req, res,
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// PHONEPE v2 — check a payment right now (used when the customer returns from PhonePe)
+// POST /api/v1/webhooks/phonepe-verify   { restaurantId, orderId | bookingId }
+// ─────────────────────────────────────────────────────────────────────────────
+router.post('/phonepe-verify', express.json(), async (req, res, next) => {
+  try {
+    const { restaurantId, orderId, bookingId } = req.body || {};
+    const recordId = orderId || bookingId;
+    if (!restaurantId || !recordId) throw new AppError('restaurantId and orderId (or bookingId) are required', 400);
+    const rest = await queryOne(
+      `SELECT id, name, phonepe_merchant_id, phonepe_salt_key, phonepe_salt_index, phonepe_env
+       FROM restaurants WHERE id = ?`, [restaurantId]);
+    if (!rest || !isPhonePeV2(rest)) return res.json({ success: true, state: 'UNSUPPORTED' });
+    const r = await settlePhonePeV2(rest, toTxnId(recordId));
+    res.json({ success: true, state: r.state });
+  } catch (err) { next(err); }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 6b. PHONEPE BUSINESS WEBHOOK — per restaurant with signature verification
 // URL: POST /api/v1/webhooks/phonepe/:restaurantId
 // Register this exact URL in PhonePe Business Dashboard
@@ -475,6 +635,22 @@ router.post(['/phonepe-init', '/payment-init'], express.json(), async (req, res,
 router.post('/phonepe/:restaurantId', express.json(), async (req, res) => {
   try {
     const { restaurantId } = req.params;
+
+    // ── v2 webhook: { event, payload: { merchantOrderId, state, ... } } ──
+    if (req.body && req.body.event && req.body.payload) {
+      const merchantOrderId = req.body.payload.merchantOrderId;
+      if (merchantOrderId) {
+        const rest = await queryOne(
+          `SELECT id, name, phonepe_merchant_id, phonepe_salt_key, phonepe_salt_index, phonepe_env
+           FROM restaurants WHERE id = ?`, [restaurantId]);
+        if (rest && isPhonePeV2(rest) && rest.phonepe_salt_key) {
+          const r = await settlePhonePeV2(rest, String(merchantOrderId));
+          console.log(`PhonePe v2 webhook ${req.body.event}: ${merchantOrderId} → ${r.state}`);
+        }
+      }
+      return res.json({ received: true });
+    }
+
     const { response }     = req.body || {};   // PhonePe sends the result base64-encoded
     const xVerify          = req.headers['x-verify'];
 
