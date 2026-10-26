@@ -5,6 +5,28 @@ const { AppError } = require('../middleware/errorHandler');
 const MENU_CACHE_TTL = 600;
 const cacheKey = (restaurantId) => `menu:${restaurantId}`;
 
+// "Deleting" an item that customers have already ordered would break order history, so such items
+// are archived instead: hidden from the menu and the admin list, but kept for old orders.
+// The is_archived column is created automatically the first time it is needed.
+let archiveReady = null;           // null = not checked yet, true/false afterwards
+async function ensureArchiveColumn() {
+  if (archiveReady !== null) return archiveReady;
+  try {
+    const col = await queryOne(
+      `SELECT COLUMN_NAME FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'menu_items' AND COLUMN_NAME = 'is_archived'`
+    );
+    if (!col) {
+      await query('ALTER TABLE menu_items ADD COLUMN is_archived TINYINT(1) NOT NULL DEFAULT 0');
+    }
+    archiveReady = true;
+  } catch (e) {
+    console.error('menu_items.is_archived could not be set up:', e.message);
+    archiveReady = false;
+  }
+  return archiveReady;
+}
+
 async function getPublicMenu(req, res, next) {
   try {
     const { restaurantSlug } = req.query;
@@ -16,6 +38,7 @@ async function getPublicMenu(req, res, next) {
     );
     if (!restaurant || !restaurant.is_active) throw new AppError('Restaurant not found', 404);
 
+    const archiveOn = await ensureArchiveColumn();
     const cached = await cacheGet(cacheKey(restaurant.id));
     if (cached) return res.json({ success: true, cached: true, data: { restaurant, menu: cached } });
 
@@ -31,7 +54,7 @@ async function getPublicMenu(req, res, next) {
               description_en, description_te, price, discounted_price,
               image_url, is_veg, is_available, preparation_time_mins, calories, tags,
               is_combo, combo_items, combo_savings
-       FROM menu_items WHERE restaurant_id = ?
+       FROM menu_items WHERE restaurant_id = ? AND is_available = 1${archiveOn ? ' AND is_archived = 0' : ''}
        ORDER BY sort_order ASC, id ASC`,
       [restaurant.id]
     );
@@ -59,9 +82,10 @@ async function getPublicMenu(req, res, next) {
 async function getAdminMenuItems(req, res, next) {
   try {
     const { categoryId } = req.query;
+    const archiveOn = await ensureArchiveColumn();
     let sql = `SELECT m.*, c.name_en AS category_name
                FROM menu_items m JOIN categories c ON c.id = m.category_id
-               WHERE m.restaurant_id = ?`;
+               WHERE m.restaurant_id = ?${archiveOn ? ' AND m.is_archived = 0' : ''}`;
     const params = [req.restaurantId];
     if (categoryId) { sql += ' AND m.category_id = ?'; params.push(categoryId); }
     sql += ' ORDER BY m.sort_order ASC, m.id ASC';
@@ -162,12 +186,34 @@ async function toggleAvailability(req, res, next) {
 async function deleteMenuItem(req, res, next) {
   try {
     const { id } = req.params;
-    const result = await query('DELETE FROM menu_items WHERE id = ? AND restaurant_id = ?', [id, req.restaurantId]);
-    if (!result.affectedRows) throw new AppError('Menu item not found', 404);
+    const item = await queryOne('SELECT id FROM menu_items WHERE id = ? AND restaurant_id = ?', [id, req.restaurantId]);
+    if (!item) throw new AppError('Menu item not found', 404);
+
+    try {
+      await query('DELETE FROM menu_items WHERE id = ? AND restaurant_id = ?', [id, req.restaurantId]);
+      await cacheDelPattern(cacheKey(req.restaurantId));
+      return res.json({ success: true, message: 'Menu item deleted' });
+    } catch (err) {
+      // 1451 / ER_ROW_IS_REFERENCED_2: old orders still point at this item
+      const referenced = err && (err.errno === 1451 || err.code === 'ER_ROW_IS_REFERENCED_2' || err.code === 'ER_ROW_IS_REFERENCED');
+      if (!referenced) throw err;
+    }
+
+    // The item is part of past orders: archive it instead of deleting it
+    if (!(await ensureArchiveColumn())) {
+      throw new AppError('This item has past orders. Use the Off button to hide it.', 409);
+    }
+    await query(
+      'UPDATE menu_items SET is_archived = 1, is_available = 0 WHERE id = ? AND restaurant_id = ?',
+      [id, req.restaurantId]
+    );
     await cacheDelPattern(cacheKey(req.restaurantId));
-    res.json({ success: true, message: 'Menu item deleted' });
+    res.json({
+      success: true,
+      archived: true,
+      message: 'Item removed from your menu (kept in past order history)',
+    });
   } catch (err) { next(err); }
 }
-
 
 module.exports = { getPublicMenu, getAdminMenuItems, createMenuItem, updateMenuItem, toggleAvailability, deleteMenuItem };
