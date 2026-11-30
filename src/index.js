@@ -107,6 +107,7 @@ mountOptional('/api/v1/menu-import', './routes/menuImport.routes');   // bulk me
 mountOptional('/api/v1/enterprise',  './routes/enterprise.routes');   // chain overview
 mountOptional('/api/v1/bills',       './routes/bill.routes');         // GST bills (Phase 1)
 mountOptional('/api/v1/storefront',  './routes/storefront.routes');   // logo / recommendations
+mountOptional('/api/v1/menu-variants', './routes/variants.routes');   // Half / Full sizes
 
 // ── 404 & error handling ──────────────────────────────────────────────────────
 app.use(notFound);

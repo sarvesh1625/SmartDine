@@ -2,6 +2,7 @@ const uuid      = require('uuid');           // uuid v13: import whole module
 const { query, queryOne, transaction } = require('../config/db');
 const { emitNewOrder, emitOrderUpdate } = require('../socket');
 const { AppError } = require('../middleware/errorHandler');
+const { ensureVariantTable } = require('../routes/variants.routes');
 const { ensureOrderNumberTables, assignOrderNumber, NO_COL, NO_JOIN } = require('../utils/orderNumber');
 
 // true when the daily-number tables are available (they create themselves; if that ever fails we just skip numbers)
@@ -45,16 +46,36 @@ async function placeOrder(req, res, next) {
       if (!found.is_available) throw new AppError(`"${found.name_en}" is currently unavailable`, 400);
     }
 
+    // Sizes (Half / Full …): price comes from the server, never from the customer's phone
+    const variantIds = [...new Set(items.map(i => Number(i.variantId)).filter(Boolean))];
+    let variants = [];
+    if (variantIds.length) {
+      await ensureVariantTable();
+      variants = await query(
+        `SELECT id, menu_item_id, label, price, is_available FROM menu_item_variants
+         WHERE id IN (${variantIds.map(() => '?').join(',')}) AND restaurant_id = ?`,
+        [...variantIds, restaurant.id]
+      );
+    }
+    for (const reqItem of items) {
+      if (!reqItem.variantId) continue;
+      const v = variants.find(x => Number(x.id) === Number(reqItem.variantId));
+      if (!v || Number(v.menu_item_id) !== Number(reqItem.menuItemId) || !v.is_available) {
+        throw new AppError('That size is no longer available — please re-select it', 400);
+      }
+    }
+
     let totalAmount = 0;
     const orderItems = items.map(reqItem => {
       const menuItem  = menuItems.find(m => Number(m.id) === Number(reqItem.menuItemId));
-      const unitPrice = menuItem.discounted_price || menuItem.price;
+      const variant   = reqItem.variantId ? variants.find(x => Number(x.id) === Number(reqItem.variantId)) : null;
+      const unitPrice = variant ? Number(variant.price) : (menuItem.discounted_price || menuItem.price);
       totalAmount += unitPrice * reqItem.quantity;
       return {
         menuItemId:         menuItem.id,
         quantity:           reqItem.quantity,
         unitPrice,
-        itemNameSnapshot:   menuItem.name_en,
+        itemNameSnapshot:   variant ? `${menuItem.name_en} (${variant.label})` : menuItem.name_en,
         customizationNotes: reqItem.customizationNotes || null,
         prepTime:           menuItem.preparation_time_mins,
       };
