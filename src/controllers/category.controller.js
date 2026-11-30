@@ -42,7 +42,7 @@ async function updateCategory(req, res, next) {
         image_url  = COALESCE(?, image_url),
         is_active  = COALESCE(?, is_active)
        WHERE id = ? AND restaurant_id = ?`,
-      [name_en, name_te, name_hi, name_ta, sort_order, image_url, is_active, id, req.restaurantId]
+      [name_en, name_te, name_hi, name_ta, sort_order, image_url, is_active, id, req.restaurantId].map(v => (v === undefined ? null : v))
     );
     await cacheDelPattern(`menu:${req.restaurantId}`);
     res.json({ success: true, message: 'Category updated' });
