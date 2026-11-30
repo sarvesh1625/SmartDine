@@ -1,0 +1,44 @@
+// Daily order numbers: 1, 2, 3 … per restaurant, restarting every day (India time).
+// Stored in its own tables — the orders table is NOT altered. Numbering can never block an order.
+const { query } = require('../config/db');
+
+let ready = null;
+function ensureOrderNumberTables() {
+  if (!ready) {
+    ready = (async () => {
+      await query(`CREATE TABLE IF NOT EXISTS order_counters (
+        restaurant_id CHAR(36) NOT NULL, day DATE NOT NULL, last_no INT UNSIGNED NOT NULL DEFAULT 0,
+        PRIMARY KEY (restaurant_id, day))`);
+      await query(`CREATE TABLE IF NOT EXISTS order_numbers (
+        order_id CHAR(36) NOT NULL PRIMARY KEY, restaurant_id CHAR(36) NOT NULL, day DATE NOT NULL,
+        order_no INT UNSIGNED NOT NULL, KEY idx_on_rest_day (restaurant_id, day))`);
+    })().catch((e) => { ready = null; throw e; });
+  }
+  return ready;
+}
+
+// "today" in India, regardless of the server's timezone
+const istDay = () => new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+
+/** Call inside the order transaction. Returns the number, or null if anything goes wrong. */
+async function assignOrderNumber(conn, restaurantId, orderId) {
+  try {
+    const day = istDay();
+    await conn.execute(
+      `INSERT INTO order_counters (restaurant_id, day, last_no) VALUES (?, ?, 1)
+       ON DUPLICATE KEY UPDATE last_no = last_no + 1`, [restaurantId, day]);
+    const [[c]] = await conn.query('SELECT last_no FROM order_counters WHERE restaurant_id = ? AND day = ?', [restaurantId, day]);
+    await conn.execute('INSERT INTO order_numbers (order_id, restaurant_id, day, order_no) VALUES (?,?,?,?)',
+      [orderId, restaurantId, day, c.last_no]);
+    return c.last_no;
+  } catch (e) {
+    console.error('[orderNumber] skipped:', e.message);
+    return null;
+  }
+}
+
+// SQL fragments so list/detail queries can show the number (LEFT JOIN → old orders just have none)
+const NO_COL  = ', onr.order_no AS order_no';
+const NO_JOIN = ' LEFT JOIN order_numbers onr ON onr.order_id = o.id';
+
+module.exports = { ensureOrderNumberTables, assignOrderNumber, NO_COL, NO_JOIN };

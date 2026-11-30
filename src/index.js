@@ -105,6 +105,8 @@ app.use('/api/v1/billing',    billingRoutes);
 app.use('/api/v1/webhooks',   webhookRoutes);
 mountOptional('/api/v1/menu-import', './routes/menuImport.routes');   // bulk menu upload
 mountOptional('/api/v1/enterprise',  './routes/enterprise.routes');   // chain overview
+mountOptional('/api/v1/bills',       './routes/bill.routes');         // GST bills (Phase 1)
+mountOptional('/api/v1/storefront',  './routes/storefront.routes');   // logo / recommendations
 
 // ── 404 & error handling ──────────────────────────────────────────────────────
 app.use(notFound);

@@ -21,7 +21,21 @@ async function authenticate(req, res, next) {
     }
 
     req.user         = user;
+    req.role         = user.role;
     req.restaurantId = user.restaurant_id;
+
+    // Super admin "open as restaurant": the panel sends X-Acting-Restaurant and every
+    // restaurant route then works on that restaurant. Ignored for every other role.
+    const acting = req.headers['x-acting-restaurant'];
+    if (acting && user.role === 'super_admin') {
+      const target = await queryOne('SELECT id, name FROM restaurants WHERE id = ?', [String(acting)]);
+      if (!target) return res.status(404).json({ success: false, message: 'Restaurant not found' });
+      req.restaurantId = target.id;
+      req.actingAs     = target;
+      if (req.method !== 'GET') {
+        console.log(`[super-admin] ${user.email} ${req.method} ${req.originalUrl} as "${target.name}"`);
+      }
+    }
     next();
   } catch (err) {
     if (err.name === 'TokenExpiredError') {
