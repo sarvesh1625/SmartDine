@@ -161,7 +161,11 @@ async function placeOrder(req, res, next) {
 async function getOrders(req, res, next) {
   try {
     const { status, date, page = 1, limit = 20 } = req.query;
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    // LIMIT/OFFSET are inlined as clean integers: pool.execute sends numbers as DOUBLE, which MySQL 8
+    // rejects with "Incorrect arguments to mysqld_stmt_execute".
+    const lim = Math.min(Math.max(parseInt(limit) || 20, 1), 200);
+    const pg  = Math.max(parseInt(page) || 1, 1);
+    const offset = (pg - 1) * lim;
     const nOn = await numbersOn();
     let sql = `SELECT o.*, t.table_number FROM orders o
                LEFT JOIN tables_info t ON t.id = o.table_id
@@ -169,15 +173,14 @@ async function getOrders(req, res, next) {
     const params = [req.restaurantId];
     if (status) { sql += ' AND o.status = ?'; params.push(status); }
     if (date)   { sql += ' AND DATE(o.created_at) = ?'; params.push(date); }
-    sql += ' ORDER BY o.created_at DESC LIMIT ? OFFSET ?';
-    params.push(parseInt(limit), offset);
+    sql += ` ORDER BY o.created_at DESC LIMIT ${lim} OFFSET ${offset}`;
 
     const orders = await query(sql, params);
     if (nOn) await attachOrderNos(orders);
     for (const order of orders) {
       order.items = await query('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
     }
-    res.json({ success: true, data: orders, page: parseInt(page), limit: parseInt(limit) });
+    res.json({ success: true, data: orders, page: pg, limit: lim });
   } catch (err) { next(err); }
 }
 
