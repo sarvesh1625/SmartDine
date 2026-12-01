@@ -3,7 +3,7 @@ const { query, queryOne, transaction } = require('../config/db');
 const { emitNewOrder, emitOrderUpdate } = require('../socket');
 const { AppError } = require('../middleware/errorHandler');
 const { ensureVariantTable } = require('../routes/variants.routes');
-const { ensureOrderNumberTables, assignOrderNumber, NO_COL, NO_JOIN } = require('../utils/orderNumber');
+const { ensureOrderNumberTables, assignOrderNumber, attachOrderNos } = require('../utils/orderNumber');
 
 // true when the daily-number tables are available (they create themselves; if that ever fails we just skip numbers)
 async function numbersOn() {
@@ -163,8 +163,8 @@ async function getOrders(req, res, next) {
     const { status, date, page = 1, limit = 20 } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
     const nOn = await numbersOn();
-    let sql = `SELECT o.*, t.table_number${nOn ? NO_COL : ''} FROM orders o
-               LEFT JOIN tables_info t ON t.id = o.table_id${nOn ? NO_JOIN : ''}
+    let sql = `SELECT o.*, t.table_number FROM orders o
+               LEFT JOIN tables_info t ON t.id = o.table_id
                WHERE o.restaurant_id = ?`;
     const params = [req.restaurantId];
     if (status) { sql += ' AND o.status = ?'; params.push(status); }
@@ -173,6 +173,7 @@ async function getOrders(req, res, next) {
     params.push(parseInt(limit), offset);
 
     const orders = await query(sql, params);
+    if (nOn) await attachOrderNos(orders);
     for (const order of orders) {
       order.items = await query('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
     }
@@ -184,12 +185,13 @@ async function getKitchenQueue(req, res, next) {
   try {
     const nOn = await numbersOn();
     const orders = await query(
-      `SELECT o.*, t.table_number${nOn ? NO_COL : ''} FROM orders o
-       LEFT JOIN tables_info t ON t.id = o.table_id${nOn ? NO_JOIN : ''}
+      `SELECT o.*, t.table_number FROM orders o
+       LEFT JOIN tables_info t ON t.id = o.table_id
        WHERE o.restaurant_id = ? AND o.status IN ('placed','confirmed','preparing')
        ORDER BY o.created_at ASC`,
       [req.restaurantId]
     );
+    if (nOn) await attachOrderNos(orders);
     for (const order of orders) {
       order.items = await query('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
     }
@@ -224,12 +226,13 @@ async function updateOrderStatus(req, res, next) {
 async function getOrderById(orderId, restaurantId) {
   const nOn = await numbersOn();
   const order = await queryOne(
-    `SELECT o.*, t.table_number${nOn ? NO_COL : ''} FROM orders o
-     LEFT JOIN tables_info t ON t.id = o.table_id${nOn ? NO_JOIN : ''}
+    `SELECT o.*, t.table_number FROM orders o
+     LEFT JOIN tables_info t ON t.id = o.table_id
      WHERE o.id = ? AND o.restaurant_id = ?`,
     [orderId, restaurantId]
   );
   if (!order) return null;
+  if (nOn) await attachOrderNos(order);
   order.items = await query('SELECT * FROM order_items WHERE order_id = ?', [orderId]);
   return order;
 }

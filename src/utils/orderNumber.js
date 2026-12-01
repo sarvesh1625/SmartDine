@@ -38,7 +38,22 @@ async function assignOrderNumber(conn, restaurantId, orderId) {
 }
 
 // SQL fragments so list/detail queries can show the number (LEFT JOIN → old orders just have none)
-const NO_COL  = ', onr.order_no AS order_no';
-const NO_JOIN = ' LEFT JOIN order_numbers onr ON onr.order_id = o.id';
+const NO_COL  = '';
+const NO_JOIN = '';
 
-module.exports = { ensureOrderNumberTables, assignOrderNumber, NO_COL, NO_JOIN };
+// Adds order_no to each order WITHOUT a SQL join (a join can fail with "Illegal mix of collations"
+// when the new table's collation differs from the orders table). Never throws.
+async function attachOrderNos(orders) {
+  try {
+    const list = Array.isArray(orders) ? orders : [orders];
+    const ids = list.filter(Boolean).map((o) => o.id);
+    if (!ids.length) return orders;
+    const rows = await query(
+      `SELECT order_id, order_no FROM order_numbers WHERE order_id IN (${ids.map(() => '?').join(',')})`, ids);
+    const map = new Map(rows.map((r) => [String(r.order_id), r.order_no]));
+    for (const o of list) if (o) o.order_no = map.get(String(o.id)) ?? null;
+  } catch (e) { console.error('[orderNumber] attach failed:', e.message); }
+  return orders;
+}
+
+module.exports = { ensureOrderNumberTables, assignOrderNumber, NO_COL, NO_JOIN, attachOrderNos };
