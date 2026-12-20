@@ -27,6 +27,22 @@ router.get('/settings', authenticate, isAdmin, async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// Saves the logo directly (the old profile route returned a 500 for a logo-only update).
+router.put('/logo', authenticate, isAdmin, async (req, res, next) => {
+  try {
+    const url = String(req.body?.logo_url || '').trim();
+    if (!/^https?:\/\//i.test(url) || url.length > 1000) {
+      return res.status(400).json({ success: false, message: 'A valid image URL is required' });
+    }
+    const col = await queryOne(
+      `SELECT COUNT(*) AS n FROM information_schema.columns
+       WHERE table_schema = DATABASE() AND table_name = 'restaurants' AND column_name = 'logo_url'`);
+    if (!col || !Number(col.n)) await query('ALTER TABLE restaurants ADD COLUMN logo_url VARCHAR(1000) NULL');
+    await query('UPDATE restaurants SET logo_url = ? WHERE id = ?', [url, req.restaurantId]);
+    res.json({ success: true, message: 'Logo saved', data: { logo_url: url } });
+  } catch (e) { next(e); }
+});
+
 router.put('/settings', authenticate, isAdmin, async (req, res, next) => {
   try {
     await ensure();
