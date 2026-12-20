@@ -22,8 +22,8 @@ router.get('/settings', authenticate, isAdmin, async (req, res, next) => {
   try {
     await ensure();
     const row = await queryOne('SELECT show_recommendations FROM restaurant_storefront WHERE restaurant_id = ?', [req.restaurantId]);
-    const r = await queryOne('SELECT logo_url FROM restaurants WHERE id = ?', [req.restaurantId]);
-    res.json({ success: true, data: { show_recommendations: !!row?.show_recommendations, logo_url: r?.logo_url || null } });
+    const r = await queryOne('SELECT name, slug, logo_url FROM restaurants WHERE id = ?', [req.restaurantId]);
+    res.json({ success: true, data: { show_recommendations: !!row?.show_recommendations, logo_url: r?.logo_url || null, name: r?.name || '', slug: r?.slug || '' } });
   } catch (e) { next(e); }
 });
 
