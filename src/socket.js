@@ -34,6 +34,11 @@ function initSocket(httpServer) {
   });
 
   io.on('connection', (socket) => {
+    // A super admin managing another restaurant ("acting as") joins that restaurant's room too
+    const acting = socket.handshake.auth?.actingRestaurant;
+    if (socket.role === 'super_admin' && acting) {
+      socket.join(`restaurant:${String(acting)}`);
+    }
     // Staff / kitchen / admin join their restaurant room
     if (socket.restaurantId) {
       socket.join(`restaurant:${socket.restaurantId}`);
