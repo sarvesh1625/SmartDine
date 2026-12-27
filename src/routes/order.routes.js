@@ -1,6 +1,6 @@
 const router = require('express').Router();
 const c      = require('../controllers/order.controller');
-const { authenticate, isStaff, isKitchen }                  = require('../middleware/auth');
+const { authenticate, isStaff, isKitchen, isSuperAdmin }                = require('../middleware/auth');
 const { validate, placeOrderSchema, updateOrderStatusSchema } = require('../utils/validators');
 const { query, queryOne } = require('../config/db');
 const { ensureOrderNumberTables, attachOrderNos } = require('../utils/orderNumber');
@@ -9,6 +9,7 @@ router.post ('/',              validate(placeOrderSchema),        c.placeOrder);
 router.get  ('/',              authenticate, isStaff,             c.getOrders);
 router.get  ('/kitchen-queue', authenticate, isKitchen,           c.getKitchenQueue);
 router.get  ('/:id',           authenticate, isStaff,             c.getOrder);
+router.delete('/:id',          authenticate, isSuperAdmin,        c.deleteOrder);
 router.patch('/:id/status',    authenticate, isKitchen, validate(updateOrderStatusSchema), c.updateOrderStatus);
 
 // Public order tracking — customers can check their order status without auth

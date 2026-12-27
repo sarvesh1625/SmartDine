@@ -240,4 +240,24 @@ async function getOrderById(orderId, restaurantId) {
   return order;
 }
 
-module.exports = { placeOrder, getOrders, getKitchenQueue, getOrder, updateOrderStatus };
+// Super admin only: permanently deletes one order (and its items, bill and daily number).
+async function deleteOrder(req, res, next) {
+  try {
+    const { id } = req.params;
+    const order = await queryOne('SELECT id, restaurant_id FROM orders WHERE id = ? AND restaurant_id = ?', [id, req.restaurantId]);
+    if (!order) throw new AppError('Order not found', 404);
+    await transaction(async (conn) => {
+      // Optional tables (created on first use) may not exist yet — ignore only that case.
+      for (const sql of ['DELETE FROM bills WHERE order_id = ?', 'DELETE FROM order_numbers WHERE order_id = ?']) {
+        try { await conn.execute(sql, [id]); }
+        catch (e) { if (e.code !== 'ER_NO_SUCH_TABLE') throw e; }
+      }
+      await conn.execute('DELETE FROM order_items WHERE order_id = ?', [id]);
+      await conn.execute('DELETE FROM orders WHERE id = ? AND restaurant_id = ?', [id, req.restaurantId]);
+    });
+    try { emitOrderUpdate(req.restaurantId, id, 'deleted'); } catch { /* live update is best-effort */ }
+    res.json({ success: true, message: 'Order deleted' });
+  } catch (err) { next(err); }
+}
+
+module.exports = { placeOrder, getOrders, getKitchenQueue, getOrder, updateOrderStatus, deleteOrder };
